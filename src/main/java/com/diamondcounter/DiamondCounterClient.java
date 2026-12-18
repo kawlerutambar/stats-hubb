@@ -3,7 +3,6 @@ package com.diamondcounter;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.rendering.v1.HudLayerRegistrationCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -13,7 +12,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stat;
 import net.minecraft.stats.StatType;
@@ -31,6 +30,7 @@ import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 public class DiamondCounterClient implements ClientModInitializer {
     public static final String MOD_ID = "diamondcounter";
@@ -192,26 +193,35 @@ public class DiamondCounterClient implements ClientModInitializer {
         registerClientTick();
     }
 
+    private static int keyCode(String name, int fallback) {
+        try {
+            Field f = InputConstants.class.getField(name);
+            Object val = f.get(null);
+            if (val instanceof Integer i) return i;
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
     private void registerKeys() {
         String category = "key.categories.diamondcounter.stats_hub";
-        openMenuKey = createKey("key.diamondcounter.open_menu", InputConstants.KEY_O, category);
-        toggleBarKey = createKey("key.diamondcounter.toggle_bar", InputConstants.KEY_G, category);
-        togglePercentKey = createKey("key.diamondcounter.toggle_percent", InputConstants.KEY_P, category);
-        toggleShortKey = createKey("key.diamondcounter.toggle_short", InputConstants.KEY_N, category);
-        toggleIconsKey = createKey("key.diamondcounter.toggle_icons", InputConstants.KEY_I, category);
-        toggleModeLineKey = createKey("key.diamondcounter.toggle_mode_line", InputConstants.KEY_J, category);
-        cycleModeKey = createKey("key.diamondcounter.cycle_mode", InputConstants.KEY_M, category);
-        refreshNowKey = createKey("key.diamondcounter.refresh_now", InputConstants.KEY_R, category);
-        toggleHudKey = createKey("key.diamondcounter.toggle_hud", InputConstants.KEY_K, category);
-        scaleUpKey = createKey("key.diamondcounter.scale_up", InputConstants.KEY_PAGE_UP, category);
-        scaleDownKey = createKey("key.diamondcounter.scale_down", InputConstants.KEY_PAGE_DOWN, category);
-        cycleColorKey = createKey("key.diamondcounter.cycle_color", InputConstants.KEY_C, category);
-        cycleBgKey = createKey("key.diamondcounter.cycle_bg", InputConstants.KEY_B, category);
-        cyclePosKey = createKey("key.diamondcounter.cycle_pos", InputConstants.KEY_L, category);
-        nudgeUpKey = createKey("key.diamondcounter.nudge_up", InputConstants.KEY_UP, category);
-        nudgeDownKey = createKey("key.diamondcounter.nudge_down", InputConstants.KEY_DOWN, category);
-        nudgeLeftKey = createKey("key.diamondcounter.nudge_left", InputConstants.KEY_LEFT, category);
-        nudgeRightKey = createKey("key.diamondcounter.nudge_right", InputConstants.KEY_RIGHT, category);
+        openMenuKey = createKey("key.diamondcounter.open_menu", keyCode("KEY_O", 79), category);
+        toggleBarKey = createKey("key.diamondcounter.toggle_bar", keyCode("KEY_G", 71), category);
+        togglePercentKey = createKey("key.diamondcounter.toggle_percent", keyCode("KEY_P", 80), category);
+        toggleShortKey = createKey("key.diamondcounter.toggle_short", keyCode("KEY_N", 78), category);
+        toggleIconsKey = createKey("key.diamondcounter.toggle_icons", keyCode("KEY_I", 73), category);
+        toggleModeLineKey = createKey("key.diamondcounter.toggle_mode_line", keyCode("KEY_J", 74), category);
+        cycleModeKey = createKey("key.diamondcounter.cycle_mode", keyCode("KEY_M", 77), category);
+        refreshNowKey = createKey("key.diamondcounter.refresh_now", keyCode("KEY_R", 82), category);
+        toggleHudKey = createKey("key.diamondcounter.toggle_hud", keyCode("KEY_K", 75), category);
+        scaleUpKey = createKey("key.diamondcounter.scale_up", keyCode("KEY_PAGE_UP", 266), category);
+        scaleDownKey = createKey("key.diamondcounter.scale_down", keyCode("KEY_PAGE_DOWN", 267), category);
+        cycleColorKey = createKey("key.diamondcounter.cycle_color", keyCode("KEY_C", 67), category);
+        cycleBgKey = createKey("key.diamondcounter.cycle_bg", keyCode("KEY_B", 66), category);
+        cyclePosKey = createKey("key.diamondcounter.cycle_pos", keyCode("KEY_L", 76), category);
+        nudgeUpKey = createKey("key.diamondcounter.nudge_up", keyCode("KEY_UP", 265), category);
+        nudgeDownKey = createKey("key.diamondcounter.nudge_down", keyCode("KEY_DOWN", 264), category);
+        nudgeLeftKey = createKey("key.diamondcounter.nudge_left", keyCode("KEY_LEFT", 263), category);
+        nudgeRightKey = createKey("key.diamondcounter.nudge_right", keyCode("KEY_RIGHT", 262), category);
     }
 
     private static KeyMapping createKey(String name, int keyCode, String categoryKey) {
@@ -220,17 +230,15 @@ public class DiamondCounterClient implements ClientModInitializer {
             Object categoryObj = resolveCategory(categoryKey);
             for (Constructor<?> ctor : KeyMapping.class.getConstructors()) {
                 Class<?>[] params = ctor.getParameterTypes();
-                if (params.length == 4 && params[0] == String.class && params[1] == int.class && params[3].isInstance(categoryObj)) {
+                if (params.length == 4 && params[0] == String.class && params[1] == int.class && categoryObj != null && params[3].isInstance(categoryObj)) {
                     return (KeyMapping) ctor.newInstance(name, keyCode, type, categoryObj);
                 }
                 if (params.length == 3 && params[0] == String.class && params[1] == int.class && params[2] == String.class) {
                     return (KeyMapping) ctor.newInstance(name, keyCode, categoryKey);
                 }
             }
-            return new KeyMapping(name, keyCode, categoryKey);
-        } catch (Exception e) {
-            return new KeyMapping(name, keyCode, categoryKey);
-        }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private static Object resolveKeyboardType() throws Exception {
@@ -249,42 +257,78 @@ public class DiamondCounterClient implements ClientModInitializer {
         try {
             Class<?> catClass = Class.forName("net.minecraft.client.KeyMapping$Category");
             for (Method m : catClass.getMethods()) {
-                if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class && java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class && Modifier.isStatic(m.getModifiers())) {
                     return m.invoke(null, categoryKey);
                 }
             }
         } catch (Exception ignored) {}
-        return categoryKey;
+        return null;
     }
 
     private void registerHudLayer() {
         try {
-            ResourceLocation layerId = ResourceLocation.fromNamespaceAndPath(MOD_ID, "stats_hud");
-            HudLayerRegistrationCallback.EVENT.register(registry -> {
-                for (Method m : registry.getClass().getMethods()) {
-                    String name = m.getName();
-                    if ((name.equals("add") || name.equals("attach") || name.equals("addLayer")) && m.getParameterCount() == 2) {
-                        Class<?> secondParam = m.getParameterTypes()[1];
-                        if (secondParam.isInterface()) {
-                            Object proxy = Proxy.newProxyInstance(
-                                    secondParam.getClassLoader(),
-                                    new Class<?>[]{secondParam},
-                                    (obj, method, args) -> {
-                                        if (args != null && args.length >= 1 && args[0] instanceof GuiGraphicsExtractor gfx) {
-                                            renderHud(gfx);
+            Identifier layerId = Identifier.fromNamespaceAndPath(MOD_ID, "stats_hud");
+            String[] callbackClasses = {
+                    "net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry",
+                    "net.fabricmc.fabric.api.client.rendering.v1.HudLayerRegistrationCallback"
+            };
+            for (String clsName : callbackClasses) {
+                try {
+                    Class<?> cls = Class.forName(clsName);
+                    Field eventField = cls.getField("EVENT");
+                    Object eventObj = eventField.get(null);
+                    for (Method regMethod : eventObj.getClass().getMethods()) {
+                        if (regMethod.getName().equals("register") && regMethod.getParameterCount() == 1) {
+                            Class<?> listenerType = regMethod.getParameterTypes()[0];
+                            if (listenerType.isInterface()) {
+                                Object listenerProxy = Proxy.newProxyInstance(
+                                        listenerType.getClassLoader(),
+                                        new Class<?>[]{listenerType},
+                                        (obj, method, args) -> {
+                                            if (args != null && args.length >= 1 && args[0] != null) {
+                                                attachToHudRegistry(args[0], layerId);
+                                            }
+                                            return null;
                                         }
-                                        return null;
-                                    }
-                            );
-                            try {
-                                m.invoke(registry, layerId, proxy);
+                                );
+                                regMethod.invoke(eventObj, listenerProxy);
                                 return;
-                            } catch (Exception ignored) {}
+                            }
                         }
                     }
-                }
-            });
+                } catch (Exception ignored) {}
+            }
         } catch (Exception ignored) {}
+    }
+
+    private void attachToHudRegistry(Object registry, Identifier layerId) {
+        for (Method m : registry.getClass().getMethods()) {
+            String name = m.getName();
+            if ((name.equals("add") || name.equals("attach") || name.equals("addLayer") || name.equals("attachElement")) && m.getParameterCount() == 2) {
+                Class<?> secondParam = m.getParameterTypes()[1];
+                if (secondParam.isInterface()) {
+                    Object proxy = Proxy.newProxyInstance(
+                            secondParam.getClassLoader(),
+                            new Class<?>[]{secondParam},
+                            (obj, method, args) -> {
+                                if (args != null) {
+                                    for (Object a : args) {
+                                        if (a instanceof GuiGraphicsExtractor gfx) {
+                                            renderHud(gfx);
+                                            break;
+                                        }
+                                    }
+                                }
+                                return null;
+                            }
+                    );
+                    try {
+                        m.invoke(registry, layerId, proxy);
+                        return;
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
     }
 
     private void registerClientTick() {
@@ -298,6 +342,37 @@ public class DiamondCounterClient implements ClientModInitializer {
                 refreshStatsNow(client);
             }
         });
+    }
+
+    private static Screen getCurrentScreen(Minecraft client) {
+        if (client == null) return null;
+        for (Method m : client.getClass().getMethods()) {
+            if (m.getParameterCount() == 0 && m.getReturnType() == Screen.class) {
+                try {
+                    return (Screen) m.invoke(client);
+                } catch (Exception ignored) {}
+            }
+        }
+        for (Field f : client.getClass().getFields()) {
+            if (f.getType() == Screen.class) {
+                try {
+                    return (Screen) f.get(client);
+                } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static boolean isGuiHidden(Minecraft mc) {
+        if (mc == null || mc.options == null) return false;
+        for (Field f : mc.options.getClass().getFields()) {
+            if (f.getType() == boolean.class && f.getName().toLowerCase(Locale.ROOT).contains("hidegui")) {
+                try {
+                    return f.getBoolean(mc.options);
+                } catch (Exception ignored) {}
+            }
+        }
+        return false;
     }
 
     private void syncWorldContext(Minecraft client) {
@@ -326,9 +401,10 @@ public class DiamondCounterClient implements ClientModInitializer {
 
     private void handleKeybinds(Minecraft client) {
         if (openMenuKey != null && openMenuKey.consumeClick()) {
-            if (client.screen == null) {
-                openScreen(new StatsHubScreen(client.screen));
-            } else if (client.screen instanceof StatsHubScreen) {
+            Screen cur = getCurrentScreen(client);
+            if (cur == null) {
+                openScreen(new StatsHubScreen(null));
+            } else if (cur instanceof StatsHubScreen) {
                 openScreen(null);
             }
         }
@@ -487,7 +563,7 @@ public class DiamondCounterClient implements ClientModInitializer {
             StatType<?> statType = findStatTypeByKey(typeKey);
             if (statType == null) return 0L;
 
-            ResourceLocation id = ResourceLocation.tryParse(targetKey);
+            Identifier id = Identifier.tryParse(targetKey);
             if (id == null) return 0L;
 
             Stat<?> stat = buildStat(statType, id);
@@ -504,7 +580,7 @@ public class DiamondCounterClient implements ClientModInitializer {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private Stat<?> buildStat(StatType statType, ResourceLocation id) {
+    private Stat<?> buildStat(StatType statType, Identifier id) {
         try {
             if (statType == Stats.CUSTOM) {
                 return Stats.CUSTOM.get(id);
@@ -524,7 +600,7 @@ public class DiamondCounterClient implements ClientModInitializer {
             for (Method m : statType.getClass().getMethods()) {
                 if (m.getName().equals("get") && m.getParameterCount() == 1) {
                     Class<?> p = m.getParameterTypes()[0];
-                    if (p == ResourceLocation.class) return (Stat<?>) m.invoke(statType, id);
+                    if (p == Identifier.class) return (Stat<?>) m.invoke(statType, id);
                     if (p == Block.class) {
                         Block b = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
                         if (b != null) return (Stat<?>) m.invoke(statType, b);
@@ -558,8 +634,23 @@ public class DiamondCounterClient implements ClientModInitializer {
         };
     }
 
+    private static Item resolveSpawnEggItem(EntityType<?> entityType) {
+        try {
+            Object raw = SpawnEggItem.byId(entityType);
+            if (raw instanceof Item item) return item;
+            if (raw instanceof Optional<?> opt && opt.isPresent()) {
+                Object inner = opt.get();
+                if (inner instanceof Item item) return item;
+                Method valMethod = inner.getClass().getMethod("value");
+                Object v = valMethod.invoke(inner);
+                if (v instanceof Item item) return item;
+            }
+        } catch (Exception ignored) {}
+        return Items.BONE;
+    }
+
     public static ItemStack resolveIcon(String typeKey, String targetKey) {
-        ResourceLocation id = ResourceLocation.tryParse(targetKey);
+        Identifier id = Identifier.tryParse(targetKey);
         if (id == null) return new ItemStack(Items.CLOCK);
 
         if ("mined".equals(typeKey)) {
@@ -581,8 +672,7 @@ public class DiamondCounterClient implements ClientModInitializer {
         if ("killed".equals(typeKey) || "killed_by".equals(typeKey)) {
             EntityType<?> entityType = BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null);
             if (entityType != null) {
-                Item egg = SpawnEggItem.byId(entityType);
-                if (egg != null) return new ItemStack(egg);
+                return new ItemStack(resolveSpawnEggItem(entityType));
             }
             return new ItemStack(Items.BONE);
         }
@@ -765,7 +855,7 @@ public class DiamondCounterClient implements ClientModInitializer {
 
     public void renderHud(GuiGraphicsExtractor graphics) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || mc.options.hideGui) return;
+        if (mc.player == null || isGuiHidden(mc)) return;
         if (!hudVisible || trackedStats.isEmpty()) return;
 
         if (cachedViews.size() != trackedStats.size()) {

@@ -3,565 +3,905 @@ package com.diamondcounter;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElement;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.fabricmc.fabric.api.client.rendering.v1.HudLayerRegistrationCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.Minecraft;
-import net.minecraft.core.Registry;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
-import net.minecraft.server.MinecraftServer;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stat;
 import net.minecraft.stats.StatType;
 import net.minecraft.stats.Stats;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.SpawnEggItem;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.storage.LevelResource;
+import org.joml.Matrix3x2fStack;
 
+import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
-import java.util.Objects;
-import java.util.Set;
+import java.util.Map;
 
-/**
- * Read-only stats HUD. It only reads the stats Minecraft already saves in the world
- * and never changes gameplay. Open the Stats Hub menu (default key O) to choose which
- * stats to show and set a goal for each one.
- *
- * Keys (changeable in Options > Controls > Diamond Counter):
- *   O = open Stats Hub     K = show/hide     L = next spot     Arrow keys = nudge
- *   Page Up / Page Down = bigger / smaller   C = text color    B = background
- *   R = refresh now        M = ignore dropped items (for "picked up" stats)
- *   I = item icons on/off       J = "Mode:" text on/off
- *   G = progress bar on/off     P = percentage on/off     N = short numbers (1M) on/off
- * Everything is saved automatically in config/diamondcounter.txt.
- */
 public class DiamondCounterClient implements ClientModInitializer {
-    public record Tracker(String type, String value, long goal) { }
+    public static final String MOD_ID = "diamondcounter";
+    public static final int MAX_TRACKED_STATS = 6;
 
-    // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right, 4 top-center, 5 bottom-center
-    private static final int PRESETS = 6;
-    private static final int MARGIN = 6, BOTTOM_CLEAR = 40, ROW_H = 24;
-    public static final int MAX_TRACKERS = 6;
+    public enum CountingMode {
+        MATCH_MINECRAFT("Match Minecraft"),
+        IGNORE_DROPPED("Ignore dropped");
 
-    private static final int[] ACCENTS = { 0xFF55FFFF, 0xFF55FF55, 0xFFFFAA00, 0xFFFF5555, 0xFFFF55FF, 0xFFFFFFFF };
-    // black, dark blue, dark green, dark red, solid black, no background
-    private static final int[] BACKGROUNDS = { 0xAA000000, 0xAA101040, 0xAA0B3010, 0xAA401010, 0xFF000000, 0x00000000 };
+        public final String label;
 
-    public static final List<Tracker> trackers = new ArrayList<>();
-    private static long[] counts = new long[0];
-    // Each world keeps its own stat list in <world folder>/statshub.txt
-    private static Path worldFile = null;
+        CountingMode(String label) {
+            this.label = label;
+        }
 
-    private static boolean visible = true;
-    private static int scalePct = 100, accent = 0, bg = 0;
-    private static int preset = 0, offX = 0, offY = 0;
-    private static boolean dirty = false;
-    // false = match Minecraft's own stat exactly.
-    // true  = for "picked up" stats, also subtract "dropped" so drop + re-pickup adds nothing.
-    private static boolean subtractDropped = false;
-    private static boolean forceRefresh = true;
-    private static boolean showBar = true;        // progress bar under each stat
-    private static boolean showPercent = false;
-    private static boolean showIcons = true;      // item picture next to each stat
-    private static boolean showModeLine = true;   // "Mode: ..." line at the bottom of the box
-    private static boolean shortNums = false;     // 1M instead of 1,000,000   // "(13.9%)" after the numbers
-    private static KeyMapping toggleKey, cycleKey, upKey, downKey, leftKey, rightKey,
-            biggerKey, smallerKey, colorKey, bgKey, refreshKey, modeKey, menuKey,
-            barKey, percentKey, shortKey, iconKey, modeLineKey;
-
-    // Own group in Options > Controls, like other mods
-    private static final KeyMapping.Category CATEGORY =
-            KeyMapping.Category.register(Identifier.fromNamespaceAndPath("diamondcounter", "main"));
-
-    // ---------- version-proof helpers (26.4 changed several signatures) ----------
-
-    /** Registers a key with Fabric API, whichever registerKeyMapping overload exists. */
-    private static KeyMapping registerKey(KeyMapping km) {
-        if (km == null) return null;
-        try {
-            for (Method m : KeyMappingHelper.class.getMethods()) {
-                if (m.getName().equals("registerKeyMapping") && m.getParameterCount() == 1) {
-                    m.invoke(null, km);
-                    return km;
-                }
-            }
-            for (Method m : KeyMappingHelper.class.getMethods()) { // newer: (mapping, context)
-                if (m.getName().equals("registerKeyMapping") && m.getParameterCount() == 2) {
-                    Class<?> ctx = Class.forName("net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingContext");
-                    m.invoke(null, km, ctx.getField("IN_GAME").get(null));
-                    return km;
-                }
-            }
-        } catch (Exception ignored) { }
-        return km;
-    }
-
-    /** Opens a screen (Gui#setScreen) without depending on its exact signature. */
-    public static void openScreen(Screen screen) {
-        Minecraft mc = Minecraft.getInstance();
-        try {
-            Object gui = mc.gui;
-            gui.getClass().getMethod("setScreen", Screen.class).invoke(gui, screen);
-            return;
-        } catch (Exception ignored) { }
-        try {
-            mc.getClass().getMethod("setScreen", Screen.class).invoke(mc, screen);
-        } catch (Exception ignored) { }
-    }
-
-    /** Sets a boolean field such as "visible" or "active" on a widget (visible became protected in 26.4). */
-    public static void setFlag(Object widget, String field, boolean value) {
-        Class<?> c = widget.getClass();
-        while (c != null) {
-            try {
-                Field f = c.getDeclaredField(field);
-                f.setAccessible(true);
-                f.setBoolean(widget, value);
-                return;
-            } catch (Exception e) {
-                c = c.getSuperclass();
-            }
+        public CountingMode next() {
+            return this == MATCH_MINECRAFT ? IGNORE_DROPPED : MATCH_MINECRAFT;
         }
     }
 
-    @FunctionalInterface
-    private interface Painter { void paint(GuiGraphicsExtractor g); }
+    public enum AccentColor {
+        CYAN("Cyan", 0xFF38BDF8),
+        GREEN("Green", 0xFF22C55E),
+        GOLD("Gold", 0xFFFACC15),
+        RED("Red", 0xFFEF4444),
+        PINK("Pink", 0xFFF472B6),
+        WHITE("White", 0xFFFFFFFF);
 
-    /** A HUD element that works whether its method takes (graphics, tracker) or only (graphics). */
-    private static HudElement hudElement(Painter painter) {
-        return (HudElement) Proxy.newProxyInstance(HudElement.class.getClassLoader(),
-                new Class<?>[] { HudElement.class },
-                (proxy, method, args) -> {
-                    switch (method.getName()) {
-                        case "hashCode": return System.identityHashCode(proxy);
-                        case "equals": return args != null && args.length == 1 && proxy == args[0];
-                        case "toString": return "StatsHubHud";
-                        default: break;
-                    }
-                    if (args != null && args.length > 0 && args[0] instanceof GuiGraphicsExtractor g) painter.paint(g);
-                    return null;
-                });
-    }
+        public final String label;
+        public final int argb;
 
-    /** Looks up a key code constant by name (names and values changed in 26.3). */
-    private static int kc(String... names) {
-        for (String n : names) {
-            try {
-                return InputConstants.class.getField(n).getInt(null);
-            } catch (Exception ignored) { }
+        AccentColor(String label, int argb) {
+            this.label = label;
+            this.argb = argb;
         }
-        return -1;
-    }
 
-    /** Builds a key mapping with whichever constructor this Minecraft version has. */
-    private static KeyMapping key(String name, int keycode) {
-        String id = "key.diamondcounter." + name;
-        KeyMapping km = null;
-        try { // newer versions: (name, keycode, category)
-            km = KeyMapping.class.getConstructor(String.class, int.class, KeyMapping.Category.class)
-                    .newInstance(id, keycode, CATEGORY);
-        } catch (Exception ignored) { }
-        if (km == null) {
-            for (String typeName : new String[] { "KEYBOARD", "KEYSYM" }) {
-                try { // older versions: (name, type, keycode, category)
-                    Class<?> typeClass = Class.forName("com.mojang.blaze3d.platform.InputConstants$Type");
-                    Object type = typeClass.getField(typeName).get(null);
-                    km = KeyMapping.class.getConstructor(String.class, typeClass, int.class, KeyMapping.Category.class)
-                            .newInstance(id, type, keycode, CATEGORY);
-                    break;
-                } catch (Exception ignored) { }
-            }
-        }
-        return registerKey(km);
-    }
-
-    private static Path cfg() { return FabricLoader.getInstance().getConfigDir().resolve("diamondcounter.txt"); }
-
-    // ---------- stat helpers ----------
-
-    public static String pretty(String id) {
-        String p = id.contains(":") ? id.substring(id.indexOf(':') + 1) : id;
-        return p.replace('_', ' ').replace('/', ' ');
-    }
-
-    public static String label(String type, String value) {
-        return pretty(value) + " (" + pretty(type) + ")";
-    }
-
-    /** Every stat Minecraft knows: {typeId, valueId, readable label}. */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    public static List<String[]> allStats() {
-        List<String[]> out = new ArrayList<>();
-        for (StatType<?> st : BuiltInRegistries.STAT_TYPE) {
-            Identifier tid = BuiltInRegistries.STAT_TYPE.getKey(st);
-            Registry reg = st.getRegistry();
-            for (Identifier vid : (Set<Identifier>) reg.keySet()) {
-                out.add(new String[] { tid.toString(), vid.toString(), label(tid.toString(), vid.toString()) });
-            }
-        }
-        return out;
-    }
-
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static Stat<?> resolve(String type, String value) {
-        try {
-            Identifier tid = Identifier.parse(type);
-            if (!BuiltInRegistries.STAT_TYPE.containsKey(tid)) return null;
-            StatType st = BuiltInRegistries.STAT_TYPE.getValue(tid);
-            Identifier vid = Identifier.parse(value);
-            Registry reg = st.getRegistry();
-            if (!reg.containsKey(vid)) return null;
-            return st.get(reg.getValue(vid));
-        } catch (Exception e) {
-            return null;
+        public AccentColor next() {
+            AccentColor[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
         }
     }
 
-    public static String modeName() {
-        return subtractDropped ? "Ignore dropped" : "Match Minecraft";
-    }
+    public enum BackgroundStyle {
+        BLACK("Black", 0xB0090D16),
+        DARK_BLUE("Dark Blue", 0xB80A192F),
+        DARK_GREEN("Dark Green", 0xB8092418),
+        DARK_RED("Dark Red", 0xB8280B10),
+        SOLID_BLACK("Solid Black", 0xFF05070C),
+        NONE("None", 0x00000000);
 
-    public static boolean barOn() { return showBar; }
-    public static boolean percentOn() { return showPercent; }
-    public static boolean shortOn() { return shortNums; }
-    public static boolean iconsOn() { return showIcons; }
-    public static boolean modeLineOn() { return showModeLine; }
+        public final String label;
+        public final int argb;
 
-    public static void toggleShort() {
-        shortNums = !shortNums;
-        save();
-    }
-
-    public static void toggleIcons() { showIcons = !showIcons; save(); }
-    public static void toggleModeLine() { showModeLine = !showModeLine; save(); }
-
-    // ---- item pictures ----
-    private static final Map<String, ItemStack> ICONS = new HashMap<>();
-    private static java.lang.reflect.Method itemMethod;
-    private static boolean itemTried = false;
-
-    private static ItemStack iconFor(Tracker t) {
-        String key = t.type() + "|" + t.value();
-        ItemStack cached = ICONS.get(key);
-        if (cached != null) return cached;
-        ItemStack out = ItemStack.EMPTY;
-        try {
-            Identifier vid = Identifier.parse(t.value());
-            Item item = null;
-            switch (t.type()) {
-                case "minecraft:mined" -> {
-                    if (BuiltInRegistries.BLOCK.containsKey(vid)) item = BuiltInRegistries.BLOCK.getValue(vid).asItem();
-                }
-                case "minecraft:killed", "minecraft:killed_by" -> {
-                    Identifier egg = Identifier.fromNamespaceAndPath(vid.getNamespace(), vid.getPath() + "_spawn_egg");
-                    if (BuiltInRegistries.ITEM.containsKey(egg)) item = BuiltInRegistries.ITEM.getValue(egg);
-                }
-                case "minecraft:custom" -> {
-                    String p = vid.getPath();
-                    if (p.contains("time")) item = Items.CLOCK;
-                    else if (p.endsWith("_one_cm")) item = Items.LEATHER_BOOTS;
-                    else if (p.equals("deaths")) item = Items.SKELETON_SKULL;
-                    else if (p.contains("kill") || p.contains("damage")) item = Items.IRON_SWORD;
-                }
-                default -> {
-                    if (BuiltInRegistries.ITEM.containsKey(vid)) item = BuiltInRegistries.ITEM.getValue(vid);
-                }
-            }
-            if (item != null) out = new ItemStack(item);
-        } catch (Exception ignored) { }
-        ICONS.put(key, out);
-        return out;
-    }
-
-    // Looks up the "draw item" method by name so a rename in Minecraft can't break the build.
-    private static void drawItem(GuiGraphicsExtractor g, ItemStack stack, int x, int y) {
-        if (stack.isEmpty()) return;
-        try {
-            if (!itemTried) {
-                itemTried = true;
-                for (String name : new String[] { "item", "renderItem", "fakeItem" }) {
-                    try {
-                        itemMethod = GuiGraphicsExtractor.class.getMethod(name, ItemStack.class, int.class, int.class);
-                        break;
-                    } catch (NoSuchMethodException ignored) { }
-                }
-            }
-            if (itemMethod != null) itemMethod.invoke(g, stack, x, y);
-        } catch (Exception ignored) { }
-    }
-
-    /** 1,000,000 -> "1M", 138,589 -> "138.59K" when short numbers are on. */
-    private static String fmt(long n) {
-        if (!shortNums || n < 1000) return String.format("%,d", n);
-        double v;
-        String suf;
-        if (n >= 1_000_000_000L) { v = n / 1e9; suf = "B"; }
-        else if (n >= 1_000_000L) { v = n / 1e6; suf = "M"; }
-        else { v = n / 1e3; suf = "K"; }
-        String t = String.format(Locale.ROOT, "%.2f", v);
-        if (t.contains(".")) t = t.replaceAll("0+$", "").replaceAll("\\.$", "");
-        return t + suf;
-    }
-
-    public static void toggleBar() { showBar = !showBar; save(); }
-    public static void togglePercent() { showPercent = !showPercent; save(); }
-
-    public static void toggleMode() {
-        subtractDropped = !subtractDropped;
-        forceRefresh = true;
-        save();
-    }
-
-    public static void setTracker(String type, String value, long goal) {
-        for (int i = 0; i < trackers.size(); i++) {
-            Tracker t = trackers.get(i);
-            if (t.type().equals(type) && t.value().equals(value)) {
-                trackers.set(i, new Tracker(type, value, goal));
-                save();
-                forceRefresh = true;
-                return;
-            }
+        BackgroundStyle(String label, int argb) {
+            this.label = label;
+            this.argb = argb;
         }
-        if (trackers.size() >= MAX_TRACKERS) trackers.remove(0);
-        trackers.add(new Tracker(type, value, goal));
-        save();
-        forceRefresh = true;
-    }
 
-    public static void removeTracker(int index) {
-        if (index >= 0 && index < trackers.size()) trackers.remove(index);
-        save();
-        forceRefresh = true;
-    }
-
-    // ---------- saving ----------
-
-    private static Path worldFileOf(MinecraftServer server) {
-        try {
-            return server.getWorldPath(LevelResource.ROOT).resolve("statshub.txt");
-        } catch (Exception e) {
-            return null;
+        public BackgroundStyle next() {
+            BackgroundStyle[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
         }
     }
 
-    private static void loadTrackers(Path f) {
-        try {
-            for (String line : Files.readAllLines(f)) {
-                if (!line.startsWith("tracker=")) continue;
-                String[] p = line.substring(8).split(";");
-                if (p.length == 3) trackers.add(new Tracker(p[0], p[1], Long.parseLong(p[2].trim())));
-            }
-        } catch (Exception ignored) { /* new world: empty list */ }
-    }
+    public enum ScreenPosition {
+        TOP_LEFT("Top Left"),
+        TOP_RIGHT("Top Right"),
+        BOTTOM_LEFT("Bottom Left"),
+        BOTTOM_RIGHT("Bottom Right"),
+        TOP_CENTER("Top Center"),
+        BOTTOM_CENTER("Bottom Center");
 
-    private static void load() {
-        try {
-            for (String line : Files.readAllLines(cfg())) {
-                int eq = line.indexOf('=');
-                if (eq < 0) continue;
-                String k = line.substring(0, eq).trim(), v = line.substring(eq + 1).trim();
-                try {
-                    switch (k) {
-                        case "preset" -> preset = Math.floorMod(Integer.parseInt(v), PRESETS);
-                        case "offsetX" -> offX = Integer.parseInt(v);
-                        case "offsetY" -> offY = Integer.parseInt(v);
-                        case "scale" -> scalePct = Math.max(50, Math.min(300, Integer.parseInt(v)));
-                        case "accent" -> accent = Math.floorMod(Integer.parseInt(v), ACCENTS.length);
-                        case "background" -> bg = Math.floorMod(Integer.parseInt(v), BACKGROUNDS.length);
-                        case "subtractDropped" -> subtractDropped = Integer.parseInt(v) == 1;
-                        case "showBar" -> showBar = Integer.parseInt(v) == 1;
-                        case "showPercent" -> showPercent = Integer.parseInt(v) == 1;
-                        case "shortNums" -> shortNums = Integer.parseInt(v) == 1;
-                        case "showIcons" -> showIcons = Integer.parseInt(v) == 1;
-                        case "showModeLine" -> showModeLine = Integer.parseInt(v) == 1;
-                        default -> { }
-                    }
-                } catch (Exception ignored) { /* skip a bad line */ }
-            }
-        } catch (Exception ignored) { /* first run: defaults */ }
-        trackers.clear();
-    }
+        public final String label;
 
-    public static void save() {
-        try {
-            List<String> lines = new ArrayList<>(List.of(
-                    "preset=" + preset, "offsetX=" + offX, "offsetY=" + offY,
-                    "scale=" + scalePct, "accent=" + accent, "background=" + bg,
-                    "subtractDropped=" + (subtractDropped ? 1 : 0),
-                    "showBar=" + (showBar ? 1 : 0), "showPercent=" + (showPercent ? 1 : 0),
-                    "shortNums=" + (shortNums ? 1 : 0),
-                    "showIcons=" + (showIcons ? 1 : 0), "showModeLine=" + (showModeLine ? 1 : 0)));
-            Files.write(cfg(), lines);
-        } catch (Exception ignored) { }
-        if (worldFile != null) {
-            try {
-                List<String> tl = new ArrayList<>();
-                for (Tracker t : trackers) tl.add("tracker=" + t.type() + ";" + t.value() + ";" + t.goal());
-                Files.write(worldFile, tl);
-            } catch (Exception ignored) { }
+        ScreenPosition(String label) {
+            this.label = label;
+        }
+
+        public ScreenPosition next() {
+            ScreenPosition[] vals = values();
+            return vals[(ordinal() + 1) % vals.length];
         }
     }
 
-    // ---------- main ----------
+    public record StatEntry(String typeKey, String targetKey, String displayName, long goal) {}
+
+    public static class LiveStatView {
+        public final StatEntry entry;
+        public final long current;
+        public final ItemStack icon;
+
+        public LiveStatView(StatEntry entry, long current, ItemStack icon) {
+            this.entry = entry;
+            this.current = current;
+            this.icon = icon;
+        }
+    }
+
+    private static DiamondCounterClient instance;
+
+    private float hudScale = 1.0f;
+    private AccentColor accentColor = AccentColor.CYAN;
+    private BackgroundStyle backgroundStyle = BackgroundStyle.BLACK;
+    private ScreenPosition screenPosition = ScreenPosition.TOP_LEFT;
+    private int nudgeX = 0;
+    private int nudgeY = 0;
+    private boolean showProgressBar = true;
+    private boolean showPercent = true;
+    private boolean shortNumbers = false;
+    private boolean showIcons = true;
+    private boolean showModeLine = true;
+    private CountingMode countingMode = CountingMode.MATCH_MINECRAFT;
+    private boolean hudVisible = true;
+
+    private final List<StatEntry> trackedStats = new ArrayList<>();
+    private final List<LiveStatView> cachedViews = new ArrayList<>();
+    private String currentWorldKey = null;
+    private Path currentWorldFile = null;
+    private int tickCounter = 0;
+
+    private KeyMapping openMenuKey;
+    private KeyMapping toggleBarKey;
+    private KeyMapping togglePercentKey;
+    private KeyMapping toggleShortKey;
+    private KeyMapping toggleIconsKey;
+    private KeyMapping toggleModeLineKey;
+    private KeyMapping cycleModeKey;
+    private KeyMapping refreshNowKey;
+    private KeyMapping toggleHudKey;
+    private KeyMapping scaleUpKey;
+    private KeyMapping scaleDownKey;
+    private KeyMapping cycleColorKey;
+    private KeyMapping cycleBgKey;
+    private KeyMapping cyclePosKey;
+    private KeyMapping nudgeUpKey;
+    private KeyMapping nudgeDownKey;
+    private KeyMapping nudgeLeftKey;
+    private KeyMapping nudgeRightKey;
+
+    public static DiamondCounterClient get() {
+        return instance;
+    }
 
     @Override
     public void onInitializeClient() {
-        load();
-        toggleKey = key("toggle", kc("KEY_K", "K"));
-        cycleKey = key("cycle", kc("KEY_L", "L"));
-        upKey = key("up", kc("KEY_UP", "UP"));
-        downKey = key("down", kc("KEY_DOWN", "DOWN"));
-        leftKey = key("left", kc("KEY_LEFT", "LEFT"));
-        rightKey = key("right", kc("KEY_RIGHT", "RIGHT"));
-        biggerKey = key("bigger", kc("KEY_PAGEUP", "KEY_PAGE_UP", "PAGEUP", "PAGE_UP"));
-        smallerKey = key("smaller", kc("KEY_PAGEDOWN", "KEY_PAGE_DOWN", "PAGEDOWN", "PAGE_DOWN"));
-        colorKey = key("color", kc("KEY_C", "C"));
-        bgKey = key("background", kc("KEY_B", "B"));
-        refreshKey = key("refresh", kc("KEY_R", "R"));
-        modeKey = key("mode", kc("KEY_M", "M"));
-        menuKey = key("menu", kc("KEY_O", "O"));
-        barKey = key("bar", kc("KEY_G", "G"));
-        percentKey = key("percent", kc("KEY_P", "P"));
-        shortKey = key("short", kc("KEY_N", "N"));
-        iconKey = key("icons", kc("KEY_I", "I"));
-        modeLineKey = key("modeline", kc("KEY_J", "J"));
+        instance = this;
+        loadGlobalConfig();
+        registerKeys();
+        registerHudLayer();
+        registerClientTick();
+    }
 
-        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            var srv = mc.getSingleplayerServer();
-            Path wf = srv == null ? null : worldFileOf(srv);
-            if (!Objects.equals(wf, worldFile)) { // entered or left a world
-                worldFile = wf;
-                trackers.clear();
-                counts = new long[0];
-                if (wf != null) loadTrackers(wf);
-                forceRefresh = true;
-            }
-            while (menuKey.consumeClick()) {
-                if (mc.player != null && srv != null) openScreen(new StatsHubScreen(null));
-            }
-            while (toggleKey.consumeClick()) visible = !visible;
-            while (cycleKey.consumeClick()) { preset = (preset + 1) % PRESETS; offX = 0; offY = 0; dirty = true; }
-            while (refreshKey.consumeClick()) forceRefresh = true;
-            while (modeKey.consumeClick()) toggleMode();
-            while (barKey.consumeClick()) toggleBar();
-            while (percentKey.consumeClick()) togglePercent();
-            while (shortKey.consumeClick()) toggleShort();
-            while (iconKey.consumeClick()) toggleIcons();
-            while (modeLineKey.consumeClick()) toggleModeLine();
-            while (colorKey.consumeClick()) { accent = (accent + 1) % ACCENTS.length; dirty = true; }
-            while (bgKey.consumeClick()) { bg = (bg + 1) % BACKGROUNDS.length; dirty = true; }
+    private void registerKeys() {
+        String category = "key.categories.diamondcounter.stats_hub";
+        openMenuKey = createKey("key.diamondcounter.open_menu", InputConstants.KEY_O, category);
+        toggleBarKey = createKey("key.diamondcounter.toggle_bar", InputConstants.KEY_G, category);
+        togglePercentKey = createKey("key.diamondcounter.toggle_percent", InputConstants.KEY_P, category);
+        toggleShortKey = createKey("key.diamondcounter.toggle_short", InputConstants.KEY_N, category);
+        toggleIconsKey = createKey("key.diamondcounter.toggle_icons", InputConstants.KEY_I, category);
+        toggleModeLineKey = createKey("key.diamondcounter.toggle_mode_line", InputConstants.KEY_J, category);
+        cycleModeKey = createKey("key.diamondcounter.cycle_mode", InputConstants.KEY_M, category);
+        refreshNowKey = createKey("key.diamondcounter.refresh_now", InputConstants.KEY_R, category);
+        toggleHudKey = createKey("key.diamondcounter.toggle_hud", InputConstants.KEY_K, category);
+        scaleUpKey = createKey("key.diamondcounter.scale_up", InputConstants.KEY_PAGE_UP, category);
+        scaleDownKey = createKey("key.diamondcounter.scale_down", InputConstants.KEY_PAGE_DOWN, category);
+        cycleColorKey = createKey("key.diamondcounter.cycle_color", InputConstants.KEY_C, category);
+        cycleBgKey = createKey("key.diamondcounter.cycle_bg", InputConstants.KEY_B, category);
+        cyclePosKey = createKey("key.diamondcounter.cycle_pos", InputConstants.KEY_L, category);
+        nudgeUpKey = createKey("key.diamondcounter.nudge_up", InputConstants.KEY_UP, category);
+        nudgeDownKey = createKey("key.diamondcounter.nudge_down", InputConstants.KEY_DOWN, category);
+        nudgeLeftKey = createKey("key.diamondcounter.nudge_left", InputConstants.KEY_LEFT, category);
+        nudgeRightKey = createKey("key.diamondcounter.nudge_right", InputConstants.KEY_RIGHT, category);
+    }
 
-            boolean moving = false;
-            if (biggerKey.isDown()) { scalePct = Math.min(300, scalePct + 2); moving = true; }
-            if (smallerKey.isDown()) { scalePct = Math.max(50, scalePct - 2); moving = true; }
-            if (upKey.isDown()) { offY -= 2; moving = true; }
-            if (downKey.isDown()) { offY += 2; moving = true; }
-            if (leftKey.isDown()) { offX -= 2; moving = true; }
-            if (rightKey.isDown()) { offX += 2; moving = true; }
-            if (moving) dirty = true;
-            else if (dirty) { save(); dirty = false; } // save once movement stops
-
-            if (mc.player == null || mc.level == null) return;
-            if (!forceRefresh && mc.level.getGameTime() % 20 != 0) return;
-            forceRefresh = false;
-            var server = mc.getSingleplayerServer();
-            if (server == null) return;
-            var sp = server.getPlayerList().getPlayer(mc.player.getUUID());
-            if (sp == null) return;
-            var stats = sp.getStats();
-            long[] fresh = new long[trackers.size()];
-            for (int i = 0; i < fresh.length; i++) {
-                Tracker t = trackers.get(i);
-                Stat<?> st = resolve(t.type(), t.value());
-                long v = st == null ? 0 : stats.getValue(st);
-                if (subtractDropped && t.type().equals("minecraft:picked_up")) {
-                    try {
-                        Item item = BuiltInRegistries.ITEM.getValue(Identifier.parse(t.value()));
-                        v -= stats.getValue(Stats.ITEM_DROPPED.get(item));
-                    } catch (Exception ignored) { }
+    private static KeyMapping createKey(String name, int keyCode, String categoryKey) {
+        try {
+            Object type = resolveKeyboardType();
+            Object categoryObj = resolveCategory(categoryKey);
+            for (Constructor<?> ctor : KeyMapping.class.getConstructors()) {
+                Class<?>[] params = ctor.getParameterTypes();
+                if (params.length == 4 && params[0] == String.class && params[1] == int.class && params[3].isInstance(categoryObj)) {
+                    return (KeyMapping) ctor.newInstance(name, keyCode, type, categoryObj);
                 }
-                fresh[i] = Math.max(0, v);
+                if (params.length == 3 && params[0] == String.class && params[1] == int.class && params[2] == String.class) {
+                    return (KeyMapping) ctor.newInstance(name, keyCode, categoryKey);
+                }
             }
-            counts = fresh;
-        });
+            return new KeyMapping(name, keyCode, categoryKey);
+        } catch (Exception e) {
+            return new KeyMapping(name, keyCode, categoryKey);
+        }
+    }
 
-        HudElementRegistry.attachElementAfter(VanillaHudElements.CHAT,
-                Identifier.fromNamespaceAndPath("diamondcounter", "hud"),
-                hudElement(g -> {
-                    if (!visible) return;
-                    var mc = Minecraft.getInstance();
-                    var font = mc.font;
-                    int n = trackers.size();
-                    if (n == 0) return;
-                    String[] texts = new String[n];
-                    int iconPad = showIcons ? 20 : 0;
-                    int w = 140;
-                    for (int i = 0; i < n; i++) {
-                        Tracker t = trackers.get(i);
-                        long c = i < counts.length ? counts[i] : 0;
-                        String pct = showPercent
-                                ? String.format("  (%.1f%%)", Math.min(100.0, 100.0 * c / Math.max(1, t.goal()))) : "";
-                        texts[i] = pretty(t.value()) + ": " + fmt(c) + " / " + fmt(t.goal()) + pct;
-                        w = Math.max(w, font.width(texts[i]) + iconPad);
-                    }
-                    w += 8;
-                    int rowH = showIcons ? (showBar ? 30 : 20) : (showBar ? ROW_H : 14);
-                    int textDy = showIcons ? 4 : 0;
-                    int barDy = showIcons ? 19 : 13;
-                    int footerY = 4 + n * rowH - 3;
-                    int h = footerY + (showModeLine ? 12 : 1);
+    private static Object resolveKeyboardType() throws Exception {
+        Class<?> typeClass = Class.forName("com.mojang.blaze3d.platform.InputConstants$Type");
+        for (String candidate : new String[]{"KEYBOARD", "KEYSYM"}) {
+            try {
+                Field f = typeClass.getField(candidate);
+                return f.get(null);
+            } catch (NoSuchFieldException ignored) {}
+        }
+        Object[] enumConstants = typeClass.getEnumConstants();
+        return enumConstants != null && enumConstants.length > 0 ? enumConstants[0] : null;
+    }
 
-                    int sw = mc.getWindow().getGuiScaledWidth(), sh = mc.getWindow().getGuiScaledHeight();
-                    float sc = scalePct / 100f;
-                    int bw = Math.round(w * sc), bh = Math.round(h * sc);
+    private static Object resolveCategory(String categoryKey) {
+        try {
+            Class<?> catClass = Class.forName("net.minecraft.client.KeyMapping$Category");
+            for (Method m : catClass.getMethods()) {
+                if (m.getParameterCount() == 1 && m.getParameterTypes()[0] == String.class && java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                    return m.invoke(null, categoryKey);
+                }
+            }
+        } catch (Exception ignored) {}
+        return categoryKey;
+    }
 
-                    int x = switch (preset) {
-                        case 1, 3 -> sw - bw - MARGIN;
-                        case 4, 5 -> (sw - bw) / 2;
-                        default -> MARGIN;
-                    };
-                    int y = switch (preset) {
-                        case 2, 3, 5 -> sh - bh - BOTTOM_CLEAR;
-                        default -> MARGIN;
-                    };
-                    x = Math.max(0, Math.min(sw - bw, x + offX));
-                    y = Math.max(0, Math.min(sh - bh, y + offY));
-
-                    int color = ACCENTS[accent];
-                    g.pose().pushMatrix();
-                    g.pose().translate((float) x, (float) y);
-                    g.pose().scale(sc, sc);
-                    g.fill(0, 0, w, h, BACKGROUNDS[bg]);
-                    int barW = w - 8;
-                    for (int i = 0; i < n; i++) {
-                        int top = 4 + i * rowH;
-                        long c = i < counts.length ? counts[i] : 0;
-                        long goal = Math.max(1, trackers.get(i).goal());
-                        if (showIcons) drawItem(g, iconFor(trackers.get(i)), 4, top);
-                        g.text(font, texts[i], 4 + iconPad, top + textDy, color, true);
-                        if (showBar) {
-                            int filled = (int) (barW * Math.min(1.0, (double) c / goal));
-                            g.fill(4, top + barDy, 4 + barW, top + barDy + 6, 0xFF333333);
-                            g.fill(4, top + barDy, 4 + filled, top + barDy + 6, color);
+    private void registerHudLayer() {
+        try {
+            ResourceLocation layerId = ResourceLocation.fromNamespaceAndPath(MOD_ID, "stats_hud");
+            HudLayerRegistrationCallback.EVENT.register(registry -> {
+                for (Method m : registry.getClass().getMethods()) {
+                    String name = m.getName();
+                    if ((name.equals("add") || name.equals("attach") || name.equals("addLayer")) && m.getParameterCount() == 2) {
+                        Class<?> secondParam = m.getParameterTypes()[1];
+                        if (secondParam.isInterface()) {
+                            Object proxy = Proxy.newProxyInstance(
+                                    secondParam.getClassLoader(),
+                                    new Class<?>[]{secondParam},
+                                    (obj, method, args) -> {
+                                        if (args != null && args.length >= 1 && args[0] instanceof GuiGraphicsExtractor gfx) {
+                                            renderHud(gfx);
+                                        }
+                                        return null;
+                                    }
+                            );
+                            try {
+                                m.invoke(registry, layerId, proxy);
+                                return;
+                            } catch (Exception ignored) {}
                         }
                     }
-                    if (showModeLine) g.text(font, "Mode: " + modeName(), 4, footerY, 0xFFAAAAAA, true);
-                    g.pose().popMatrix();
-                }));
+                }
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void registerClientTick() {
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            syncWorldContext(client);
+            handleKeybinds(client);
+
+            tickCounter++;
+            if (tickCounter >= 20) {
+                tickCounter = 0;
+                refreshStatsNow(client);
+            }
+        });
+    }
+
+    private void syncWorldContext(Minecraft client) {
+        IntegratedServer server = client.getSingleplayerServer();
+        if (server == null) {
+            if (currentWorldKey != null) {
+                currentWorldKey = null;
+                currentWorldFile = null;
+                trackedStats.clear();
+                cachedViews.clear();
+            }
+            return;
+        }
+
+        Path worldRoot = server.getWorldPath(LevelResource.ROOT).normalize();
+        String worldKey = worldRoot.toString();
+        if (!worldKey.equals(currentWorldKey)) {
+            currentWorldKey = worldKey;
+            currentWorldFile = worldRoot.resolve("statshub.txt");
+            trackedStats.clear();
+            cachedViews.clear();
+            loadWorldStats();
+            refreshStatsNow(client);
+        }
+    }
+
+    private void handleKeybinds(Minecraft client) {
+        if (openMenuKey != null && openMenuKey.consumeClick()) {
+            if (client.screen == null) {
+                openScreen(new StatsHubScreen(client.screen));
+            } else if (client.screen instanceof StatsHubScreen) {
+                openScreen(null);
+            }
+        }
+
+        boolean changed = false;
+        if (toggleBarKey != null && toggleBarKey.consumeClick()) {
+            showProgressBar = !showProgressBar;
+            changed = true;
+        }
+        if (togglePercentKey != null && togglePercentKey.consumeClick()) {
+            showPercent = !showPercent;
+            changed = true;
+        }
+        if (toggleShortKey != null && toggleShortKey.consumeClick()) {
+            shortNumbers = !shortNumbers;
+            changed = true;
+        }
+        if (toggleIconsKey != null && toggleIconsKey.consumeClick()) {
+            showIcons = !showIcons;
+            changed = true;
+        }
+        if (toggleModeLineKey != null && toggleModeLineKey.consumeClick()) {
+            showModeLine = !showModeLine;
+            changed = true;
+        }
+        if (cycleModeKey != null && cycleModeKey.consumeClick()) {
+            countingMode = countingMode.next();
+            changed = true;
+        }
+        if (toggleHudKey != null && toggleHudKey.consumeClick()) {
+            hudVisible = !hudVisible;
+            changed = true;
+        }
+        if (cycleColorKey != null && cycleColorKey.consumeClick()) {
+            accentColor = accentColor.next();
+            changed = true;
+        }
+        if (cycleBgKey != null && cycleBgKey.consumeClick()) {
+            backgroundStyle = backgroundStyle.next();
+            changed = true;
+        }
+        if (cyclePosKey != null && cyclePosKey.consumeClick()) {
+            screenPosition = screenPosition.next();
+            nudgeX = 0;
+            nudgeY = 0;
+            changed = true;
+        }
+
+        if (scaleUpKey != null && scaleUpKey.isDown()) {
+            hudScale = Math.min(3.0f, hudScale + 0.03f);
+            changed = true;
+        }
+        if (scaleDownKey != null && scaleDownKey.isDown()) {
+            hudScale = Math.max(0.5f, hudScale - 0.03f);
+            changed = true;
+        }
+        if (nudgeUpKey != null && nudgeUpKey.isDown()) {
+            nudgeY -= 2;
+            changed = true;
+        }
+        if (nudgeDownKey != null && nudgeDownKey.isDown()) {
+            nudgeY += 2;
+            changed = true;
+        }
+        if (nudgeLeftKey != null && nudgeLeftKey.isDown()) {
+            nudgeX -= 2;
+            changed = true;
+        }
+        if (nudgeRightKey != null && nudgeRightKey.isDown()) {
+            nudgeX += 2;
+            changed = true;
+        }
+
+        if (refreshNowKey != null && refreshNowKey.consumeClick()) {
+            refreshStatsNow(client);
+        }
+
+        if (changed) {
+            saveGlobalConfig();
+            refreshStatsNow(client);
+        }
+    }
+
+    public static void openScreen(Screen screen) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gui == null) return;
+        for (Method m : mc.gui.getClass().getMethods()) {
+            if (m.getName().equals("setScreen") && m.getParameterCount() == 1) {
+                try {
+                    m.invoke(mc.gui, screen);
+                    return;
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public void refreshStatsNow() {
+        refreshStatsNow(Minecraft.getInstance());
+    }
+
+    public void refreshStatsNow(Minecraft client) {
+        if (client == null || trackedStats.isEmpty()) {
+            cachedViews.clear();
+            return;
+        }
+
+        IntegratedServer server = client.getSingleplayerServer();
+        LocalPlayer localPlayer = client.player;
+        if (server == null || localPlayer == null) {
+            return;
+        }
+
+        ServerPlayer serverPlayer = server.getPlayerList().getPlayer(localPlayer.getUUID());
+        if (serverPlayer == null) {
+            return;
+        }
+
+        Object statsCounter = resolvePlayerStatsCounter(serverPlayer);
+        if (statsCounter == null) {
+            return;
+        }
+
+        List<LiveStatView> updated = new ArrayList<>();
+        for (StatEntry entry : trackedStats) {
+            long val = readStatValue(statsCounter, entry.typeKey(), entry.targetKey(), countingMode);
+            ItemStack icon = resolveIcon(entry.typeKey(), entry.targetKey());
+            updated.add(new LiveStatView(entry, val, icon));
+        }
+        cachedViews.clear();
+        cachedViews.addAll(updated);
+    }
+
+    private Object resolvePlayerStatsCounter(ServerPlayer player) {
+        for (Method m : player.getClass().getMethods()) {
+            if (m.getParameterCount() == 0 && (m.getName().equals("getStats") || m.getName().toLowerCase(Locale.ROOT).contains("stat"))) {
+                try {
+                    Object res = m.invoke(player);
+                    if (res != null) return res;
+                } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private long readStatValue(Object statsCounter, String typeKey, String targetKey, CountingMode mode) {
+        long base = querySingleStat(statsCounter, typeKey, targetKey);
+        if (mode == CountingMode.IGNORE_DROPPED && "picked_up".equals(typeKey)) {
+            long dropped = querySingleStat(statsCounter, "dropped", targetKey);
+            return Math.max(0L, base - dropped);
+        }
+        return Math.max(0L, base);
+    }
+
+    private long querySingleStat(Object statsCounter, String typeKey, String targetKey) {
+        try {
+            StatType<?> statType = findStatTypeByKey(typeKey);
+            if (statType == null) return 0L;
+
+            ResourceLocation id = ResourceLocation.tryParse(targetKey);
+            if (id == null) return 0L;
+
+            Stat<?> stat = buildStat(statType, id);
+            if (stat == null) return 0L;
+
+            for (Method m : statsCounter.getClass().getMethods()) {
+                if (m.getName().equals("getValue") && m.getParameterCount() == 1) {
+                    Object out = m.invoke(statsCounter, stat);
+                    if (out instanceof Number n) return n.longValue();
+                }
+            }
+        } catch (Exception ignored) {}
+        return 0L;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private Stat<?> buildStat(StatType statType, ResourceLocation id) {
+        try {
+            if (statType == Stats.CUSTOM) {
+                return Stats.CUSTOM.get(id);
+            }
+            if (statType == Stats.BLOCK_MINED) {
+                Block block = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+                if (block != null) return statType.get(block);
+            }
+            if (statType == Stats.ITEM_CRAFTED || statType == Stats.ITEM_USED || statType == Stats.ITEM_PICKED_UP || statType == Stats.ITEM_DROPPED || statType == Stats.ITEM_BROKEN) {
+                Item item = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+                if (item != null) return statType.get(item);
+            }
+            if (statType == Stats.ENTITY_KILLED || statType == Stats.ENTITY_KILLED_BY) {
+                EntityType<?> entityType = BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null);
+                if (entityType != null) return statType.get(entityType);
+            }
+            for (Method m : statType.getClass().getMethods()) {
+                if (m.getName().equals("get") && m.getParameterCount() == 1) {
+                    Class<?> p = m.getParameterTypes()[0];
+                    if (p == ResourceLocation.class) return (Stat<?>) m.invoke(statType, id);
+                    if (p == Block.class) {
+                        Block b = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+                        if (b != null) return (Stat<?>) m.invoke(statType, b);
+                    }
+                    if (p == Item.class) {
+                        Item it = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+                        if (it != null) return (Stat<?>) m.invoke(statType, it);
+                    }
+                    if (p == EntityType.class) {
+                        EntityType<?> et = BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null);
+                        if (et != null) return (Stat<?>) m.invoke(statType, et);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static StatType<?> findStatTypeByKey(String typeKey) {
+        return switch (typeKey) {
+            case "mined" -> Stats.BLOCK_MINED;
+            case "broken" -> Stats.ITEM_BROKEN;
+            case "crafted" -> Stats.ITEM_CRAFTED;
+            case "used" -> Stats.ITEM_USED;
+            case "picked_up" -> Stats.ITEM_PICKED_UP;
+            case "dropped" -> Stats.ITEM_DROPPED;
+            case "killed" -> Stats.ENTITY_KILLED;
+            case "killed_by" -> Stats.ENTITY_KILLED_BY;
+            case "custom" -> Stats.CUSTOM;
+            default -> null;
+        };
+    }
+
+    public static ItemStack resolveIcon(String typeKey, String targetKey) {
+        ResourceLocation id = ResourceLocation.tryParse(targetKey);
+        if (id == null) return new ItemStack(Items.CLOCK);
+
+        if ("mined".equals(typeKey)) {
+            Block block = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+            if (block != null) {
+                Item blockItem = block.asItem();
+                if (blockItem != null && blockItem != Items.AIR) {
+                    return new ItemStack(blockItem);
+                }
+            }
+        }
+        if ("broken".equals(typeKey) || "crafted".equals(typeKey) || "used".equals(typeKey)
+                || "picked_up".equals(typeKey) || "dropped".equals(typeKey)) {
+            Item item = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+            if (item != null && item != Items.AIR) {
+                return new ItemStack(item);
+            }
+        }
+        if ("killed".equals(typeKey) || "killed_by".equals(typeKey)) {
+            EntityType<?> entityType = BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null);
+            if (entityType != null) {
+                Item egg = SpawnEggItem.byId(entityType);
+                if (egg != null) return new ItemStack(egg);
+            }
+            return new ItemStack(Items.BONE);
+        }
+        if ("custom".equals(typeKey)) {
+            String path = id.getPath();
+            if (path.contains("time") || path.contains("play") || path.contains("minute") || path.contains("tick") || path.contains("sleep") || path.contains("rest")) {
+                return new ItemStack(Items.CLOCK);
+            }
+            if (path.contains("walk") || path.contains("sprint") || path.contains("swim") || path.contains("fly") || path.contains("climb") || path.contains("boat") || path.contains("horse") || path.contains("minecart")) {
+                return new ItemStack(Items.LEATHER_BOOTS);
+            }
+            if (path.contains("jump")) return new ItemStack(Items.RABBIT_FOOT);
+            if (path.contains("damage")) return new ItemStack(Items.IRON_SWORD);
+            if (path.contains("fish")) return new ItemStack(Items.FISHING_ROD);
+            if (path.contains("enchant")) return new ItemStack(Items.ENCHANTING_TABLE);
+            if (path.contains("chest") || path.contains("barrel") || path.contains("shulker")) return new ItemStack(Items.CHEST);
+            if (path.contains("death")) return new ItemStack(Items.SKELETON_SKULL);
+            return new ItemStack(Items.CLOCK);
+        }
+        return new ItemStack(Items.CLOCK);
+    }
+
+    public List<StatEntry> getTrackedStats() {
+        return List.copyOf(trackedStats);
+    }
+
+    public void addOrUpdateStat(String typeKey, String targetKey, String displayName, long goal) {
+        long safeGoal = Math.max(1L, goal);
+        StatEntry updated = new StatEntry(typeKey, targetKey, displayName, safeGoal);
+
+        for (int i = 0; i < trackedStats.size(); i++) {
+            StatEntry existing = trackedStats.get(i);
+            if (existing.typeKey().equals(typeKey) && existing.targetKey().equals(targetKey)) {
+                trackedStats.set(i, updated);
+                saveWorldStats();
+                refreshStatsNow();
+                return;
+            }
+        }
+
+        if (trackedStats.size() >= MAX_TRACKED_STATS) {
+            trackedStats.remove(trackedStats.size() - 1);
+        }
+        trackedStats.add(updated);
+        saveWorldStats();
+        refreshStatsNow();
+    }
+
+    public void removeStatAt(int index) {
+        if (index >= 0 && index < trackedStats.size()) {
+            trackedStats.remove(index);
+            saveWorldStats();
+            refreshStatsNow();
+        }
+    }
+
+    private Path globalConfigPath() {
+        return FabricLoader.getInstance().getConfigDir().resolve("diamondcounter.txt");
+    }
+
+    public void saveGlobalConfig() {
+        Path path = globalConfigPath();
+        Map<String, String> kv = new LinkedHashMap<>();
+        kv.put("scale", String.format(Locale.ROOT, "%.2f", hudScale));
+        kv.put("color", accentColor.name());
+        kv.put("background", backgroundStyle.name());
+        kv.put("position", screenPosition.name());
+        kv.put("nudgeX", Integer.toString(nudgeX));
+        kv.put("nudgeY", Integer.toString(nudgeY));
+        kv.put("progressBar", Boolean.toString(showProgressBar));
+        kv.put("percent", Boolean.toString(showPercent));
+        kv.put("shortNumbers", Boolean.toString(shortNumbers));
+        kv.put("icons", Boolean.toString(showIcons));
+        kv.put("modeLine", Boolean.toString(showModeLine));
+        kv.put("mode", countingMode.name());
+        kv.put("visible", Boolean.toString(hudVisible));
+
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<String, String> e : kv.entrySet()) {
+            lines.add(e.getKey() + "=" + e.getValue());
+        }
+        try {
+            Files.createDirectories(path.getParent());
+            Files.write(path, lines, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {}
+    }
+
+    private void loadGlobalConfig() {
+        Path path = globalConfigPath();
+        if (!Files.exists(path)) {
+            saveGlobalConfig();
+            return;
+        }
+        try {
+            for (String line : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+                int idx = line.indexOf('=');
+                if (idx <= 0) continue;
+                String k = line.substring(0, idx).trim();
+                String v = line.substring(idx + 1).trim();
+                switch (k) {
+                    case "scale" -> hudScale = clamp(parseFloatSafe(v, 1.0f), 0.5f, 3.0f);
+                    case "color" -> accentColor = parseEnumSafe(AccentColor.class, v, AccentColor.CYAN);
+                    case "background" -> backgroundStyle = parseEnumSafe(BackgroundStyle.class, v, BackgroundStyle.BLACK);
+                    case "position" -> screenPosition = parseEnumSafe(ScreenPosition.class, v, ScreenPosition.TOP_LEFT);
+                    case "nudgeX" -> nudgeX = parseIntSafe(v, 0);
+                    case "nudgeY" -> nudgeY = parseIntSafe(v, 0);
+                    case "progressBar" -> showProgressBar = Boolean.parseBoolean(v);
+                    case "percent" -> showPercent = Boolean.parseBoolean(v);
+                    case "shortNumbers" -> shortNumbers = Boolean.parseBoolean(v);
+                    case "icons" -> showIcons = Boolean.parseBoolean(v);
+                    case "modeLine" -> showModeLine = Boolean.parseBoolean(v);
+                    case "mode" -> countingMode = parseEnumSafe(CountingMode.class, v, CountingMode.MATCH_MINECRAFT);
+                    case "visible" -> hudVisible = Boolean.parseBoolean(v);
+                    default -> {}
+                }
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void saveWorldStats() {
+        if (currentWorldFile == null) return;
+        List<String> lines = new ArrayList<>();
+        for (StatEntry e : trackedStats) {
+            String safeName = e.displayName().replace("|", "/");
+            lines.add(e.typeKey() + "|" + e.targetKey() + "|" + e.goal() + "|" + safeName);
+        }
+        try {
+            Files.createDirectories(currentWorldFile.getParent());
+            Files.write(currentWorldFile, lines, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {}
+    }
+
+    private void loadWorldStats() {
+        trackedStats.clear();
+        if (currentWorldFile == null || !Files.exists(currentWorldFile)) {
+            return;
+        }
+        try {
+            for (String line : Files.readAllLines(currentWorldFile, StandardCharsets.UTF_8)) {
+                if (trackedStats.size() >= MAX_TRACKED_STATS) break;
+                String[] parts = line.split("\|", 4);
+                if (parts.length < 3) continue;
+                String typeKey = parts[0].trim();
+                String targetKey = parts[1].trim();
+                long goal = Math.max(1L, parseLongSafe(parts[2].trim(), 1L));
+                String name = parts.length >= 4 && !parts[3].isBlank() ? parts[3].trim() : formatFallbackName(targetKey);
+                trackedStats.add(new StatEntry(typeKey, targetKey, name, goal));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    public static String formatFallbackName(String targetKey) {
+        int colon = targetKey.indexOf(':');
+        String raw = colon >= 0 ? targetKey.substring(colon + 1) : targetKey;
+        return raw.replace('_', ' ');
+    }
+
+    public static String formatCount(long value, boolean shortFormat) {
+        if (!shortFormat) {
+            return String.format(Locale.US, "%,d", value);
+        }
+        if (value >= 1_000_000_000L) {
+            return trimTrailingZeros(String.format(Locale.US, "%.2f", value / 1_000_000_000.0)) + "B";
+        }
+        if (value >= 1_000_000L) {
+            return trimTrailingZeros(String.format(Locale.US, "%.2f", value / 1_000_000.0)) + "M";
+        }
+        if (value >= 1_000L) {
+            return trimTrailingZeros(String.format(Locale.US, "%.2f", value / 1_000.0)) + "K";
+        }
+        return Long.toString(value);
+    }
+
+    private static String trimTrailingZeros(String s) {
+        if (!s.contains(".")) return s;
+        while (s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    public void renderHud(GuiGraphicsExtractor graphics) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.options.hideGui) return;
+        if (!hudVisible || trackedStats.isEmpty()) return;
+
+        if (cachedViews.size() != trackedStats.size()) {
+            refreshStatsNow(mc);
+        }
+        if (cachedViews.isEmpty()) return;
+
+        Font font = mc.font;
+        int rowHeight = showProgressBar ? 24 : 14;
+        int padding = 6;
+        int boxWidth = 178;
+        int contentHeight = cachedViews.size() * rowHeight + (showModeLine ? 12 : 0);
+        int boxHeight = padding * 2 + contentHeight;
+
+        int screenW = mc.getWindow().getGuiScaledWidth();
+        int screenH = mc.getWindow().getGuiScaledHeight();
+
+        int scaledW = Math.round(boxWidth * hudScale);
+        int scaledH = Math.round(boxHeight * hudScale);
+
+        int baseX = switch (screenPosition) {
+            case TOP_LEFT, BOTTOM_LEFT -> 6;
+            case TOP_RIGHT, BOTTOM_RIGHT -> screenW - scaledW - 6;
+            case TOP_CENTER, BOTTOM_CENTER -> (screenW - scaledW) / 2;
+        };
+
+        int hotbarClearance = 26;
+        int baseY = switch (screenPosition) {
+            case TOP_LEFT, TOP_RIGHT, TOP_CENTER -> 6;
+            case BOTTOM_LEFT, BOTTOM_RIGHT, BOTTOM_CENTER -> screenH - scaledH - hotbarClearance;
+        };
+
+        int maxX = Math.max(0, screenW - scaledW);
+        int maxY = Math.max(0, screenH - scaledH - (isBottomPosition(screenPosition) ? hotbarClearance : 0));
+
+        int finalX = clamp(baseX + nudgeX, 0, maxX);
+        int finalY = clamp(baseY + nudgeY, 0, maxY);
+
+        Matrix3x2fStack pose = graphics.pose();
+        pose.pushMatrix();
+        pose.translate((float) finalX, (float) finalY);
+        pose.scale(hudScale, hudScale);
+
+        if (backgroundStyle.argb != 0) {
+            graphics.fill(0, 0, boxWidth, boxHeight, backgroundStyle.argb);
+        }
+
+        int yCursor = padding;
+        for (LiveStatView view : cachedViews) {
+            int textX = padding;
+            if (showIcons) {
+                drawItemIcon(graphics, view.icon, padding, yCursor + (showProgressBar ? 1 : -2));
+                textX += 20;
+            }
+
+            String pctText = showPercent
+                    ? String.format(Locale.US, " (%.1f%%)", Math.min(999.9, (view.current * 100.0) / Math.max(1L, view.entry.goal())))
+                    : "";
+            String line = view.entry.displayName() + ": "
+                    + formatCount(view.current, shortNumbers) + " / "
+                    + formatCount(view.entry.goal(), shortNumbers) + pctText;
+
+            String clipped = font.plainSubstrByWidth(line, boxWidth - textX - padding);
+            graphics.text(font, clipped, textX, yCursor + 1, 0xFFFFFFFF, true);
+
+            if (showProgressBar) {
+                int barX = textX;
+                int barY = yCursor + 12;
+                int barW = boxWidth - barX - padding;
+                int barH = 5;
+                graphics.fill(barX, barY, barX + barW, barY + barH, 0x88111827);
+                double ratio = Math.min(1.0, Math.max(0.0, (double) view.current / (double) Math.max(1L, view.entry.goal())));
+                int fillW = (int) Math.round(barW * ratio);
+                if (fillW > 0) {
+                    graphics.fill(barX, barY, barX + fillW, barY + barH, accentColor.argb);
+                }
+            }
+
+            yCursor += rowHeight;
+        }
+
+        if (showModeLine) {
+            String modeText = "Mode: " + countingMode.label;
+            graphics.text(font, modeText, padding, boxHeight - padding - 8, 0xFF9CA3AF, false);
+        }
+
+        pose.popMatrix();
+    }
+
+    private static boolean isBottomPosition(ScreenPosition pos) {
+        return pos == ScreenPosition.BOTTOM_LEFT || pos == ScreenPosition.BOTTOM_RIGHT || pos == ScreenPosition.BOTTOM_CENTER;
+    }
+
+    private static void drawItemIcon(GuiGraphicsExtractor graphics, ItemStack stack, int x, int y) {
+        if (stack == null || stack.isEmpty()) return;
+        for (Method m : graphics.getClass().getMethods()) {
+            if (m.getName().equals("item") && m.getParameterCount() == 3) {
+                try {
+                    m.invoke(graphics, stack, x, y);
+                    return;
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public float getHudScale() { return hudScale; }
+    public AccentColor getAccentColor() { return accentColor; }
+    public BackgroundStyle getBackgroundStyle() { return backgroundStyle; }
+    public ScreenPosition getScreenPosition() { return screenPosition; }
+    public boolean isShowProgressBar() { return showProgressBar; }
+    public boolean isShowPercent() { return showPercent; }
+    public boolean isShortNumbers() { return shortNumbers; }
+    public boolean isShowIcons() { return showIcons; }
+    public boolean isShowModeLine() { return showModeLine; }
+    public CountingMode getCountingMode() { return countingMode; }
+    public boolean isHudVisible() { return hudVisible; }
+
+    public void setHudScale(float s) { hudScale = clamp(s, 0.5f, 3.0f); saveGlobalConfig(); }
+    public void cycleColor() { accentColor = accentColor.next(); saveGlobalConfig(); }
+    public void cycleBackground() { backgroundStyle = backgroundStyle.next(); saveGlobalConfig(); }
+    public void cyclePosition() { screenPosition = screenPosition.next(); nudgeX = 0; nudgeY = 0; saveGlobalConfig(); }
+    public void toggleProgressBar() { showProgressBar = !showProgressBar; saveGlobalConfig(); }
+    public void togglePercent() { showPercent = !showPercent; saveGlobalConfig(); }
+    public void toggleShortNumbers() { shortNumbers = !shortNumbers; saveGlobalConfig(); }
+    public void toggleIcons() { showIcons = !showIcons; saveGlobalConfig(); }
+    public void toggleModeLine() { showModeLine = !showModeLine; saveGlobalConfig(); }
+    public void cycleCountingMode() { countingMode = countingMode.next(); saveGlobalConfig(); refreshStatsNow(); }
+    public void toggleHudVisible() { hudVisible = !hudVisible; saveGlobalConfig(); }
+
+    private static float clamp(float v, float min, float max) { return Math.max(min, Math.min(max, v)); }
+    private static int clamp(int v, int min, int max) { return Math.max(min, Math.min(max, v)); }
+    private static float parseFloatSafe(String s, float def) { try { return Float.parseFloat(s); } catch (Exception e) { return def; } }
+    private static int parseIntSafe(String s, int def) { try { return Integer.parseInt(s); } catch (Exception e) { return def; } }
+    private static long parseLongSafe(String s, long def) { try { return Long.parseLong(s); } catch (Exception e) { return def; } }
+
+    private static <E extends Enum<E>> E parseEnumSafe(Class<E> cls, String v, E def) {
+        try { return Enum.valueOf(cls, v); } catch (Exception e) { return def; }
     }
 }

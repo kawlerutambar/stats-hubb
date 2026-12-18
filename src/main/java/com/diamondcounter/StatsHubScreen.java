@@ -4,172 +4,352 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
-/** The Stats Hub menu: search any Minecraft stat, set a goal, and put it on screen. */
 public class StatsHubScreen extends Screen {
-    private static List<String[]> ALL;
-    private static String searchText = "";
-    private static int page = 0;
-    private static String[] selected;
+    private static final String[] TYPE_FILTERS = {
+            "all", "mined", "broken", "crafted", "used", "picked_up", "dropped", "killed", "killed_by", "custom"
+    };
+
+    public record StatCatalogItem(String typeKey, String targetKey, String label) {
+        public String searchableText() {
+            return (typeKey + " " + targetKey + " " + label).toLowerCase(Locale.ROOT);
+        }
+    }
 
     private final Screen parent;
-    private List<String[]> filtered = new ArrayList<>();
-    private Button[] rows;
-    private Button prev, next;
-    private EditBox search, goalBox;
-    private int rowCount, leftX, leftW, rightX, rightW;
+    private final List<StatCatalogItem> allStats = new ArrayList<>();
+    private final List<StatCatalogItem> filteredStats = new ArrayList<>();
+
+    private EditBox searchBox;
+    private EditBox goalBox;
+    private StatCatalogItem selectedStat;
+    private int filterIndex = 0;
+    private int catalogPage = 0;
+    private int catalogPerPage = 7;
+
+    private Button filterButton;
+    private Button prevPageButton;
+    private Button nextPageButton;
+    private Button addUpdateButton;
+    private final List<Button> catalogRowButtons = new ArrayList<>();
+    private final List<Button> activeRowButtons = new ArrayList<>();
 
     public StatsHubScreen(Screen parent) {
         super(Component.literal("Stats Hub"));
         this.parent = parent;
+        buildCatalog();
+        applyFilter();
+    }
+
+    private void buildCatalog() {
+        allStats.clear();
+
+        for (Block block : BuiltInRegistries.BLOCK) {
+            Identifier id = BuiltInRegistries.BLOCK.getKey(block);
+            if (id != null && !id.getPath().equals("air")) {
+                String label = humanize(id.getPath()) + " (mined)";
+                allStats.add(new StatCatalogItem("mined", id.toString(), label));
+            }
+        }
+
+        for (Item item : BuiltInRegistries.ITEM) {
+            Identifier id = BuiltInRegistries.ITEM.getKey(item);
+            if (id == null || id.getPath().equals("air")) continue;
+            String base = humanize(id.getPath());
+            if (item.getMaxDamage() > 0) {
+                allStats.add(new StatCatalogItem("broken", id.toString(), base + " (broken)"));
+            }
+            allStats.add(new StatCatalogItem("crafted", id.toString(), base + " (crafted)"));
+            allStats.add(new StatCatalogItem("used", id.toString(), base + " (used)"));
+            allStats.add(new StatCatalogItem("picked_up", id.toString(), base + " (picked up)"));
+            allStats.add(new StatCatalogItem("dropped", id.toString(), base + " (dropped)"));
+        }
+
+        for (EntityType<?> entityType : BuiltInRegistries.ENTITY_TYPE) {
+            Identifier id = BuiltInRegistries.ENTITY_TYPE.getKey(entityType);
+            if (id == null) continue;
+            String base = humanize(id.getPath());
+            allStats.add(new StatCatalogItem("killed", id.toString(), base + " (killed)"));
+            allStats.add(new StatCatalogItem("killed_by", id.toString(), base + " (killed by)"));
+        }
+
+        for (Identifier customId : BuiltInRegistries.CUSTOM_STAT) {
+            String base = humanize(customId.getPath());
+            allStats.add(new StatCatalogItem("custom", customId.toString(), base + " (custom)"));
+        }
+
+        allStats.sort(Comparator.comparing(StatCatalogItem::label, String.CASE_INSENSITIVE_ORDER));
+        if (!allStats.isEmpty()) {
+            selectedStat = allStats.get(0);
+        }
     }
 
     @Override
     protected void init() {
-        if (ALL == null) ALL = DiamondCounterClient.allStats();
-        leftX = 10;
-        leftW = Math.min(260, this.width / 2);
-        rightX = leftX + leftW + 12;
-        rightW = Math.max(120, this.width - rightX - 10);
-        rowCount = Math.max(3, Math.min(9, (this.height - 110) / 22));
+        catalogRowButtons.clear();
+        activeRowButtons.clear();
 
-        search = new EditBox(this.font, leftX, 26, leftW, 20, Component.literal("Search"));
-        search.setValue(searchText);
-        search.setResponder(s -> { searchText = s; page = 0; refreshRows(); });
-        this.addRenderableWidget(search);
+        int leftX = 14;
+        int topY = 24;
+        int colW = Math.min(260, Math.max(170, (this.width / 2) - 24));
 
-        rows = new Button[rowCount];
-        for (int i = 0; i < rowCount; i++) {
-            final int idx = i;
-            rows[i] = Button.builder(Component.empty(), b -> pick(idx))
-                    .bounds(leftX, 52 + i * 22, leftW, 20).build();
-            this.addRenderableWidget(rows[i]);
+        searchBox = new EditBox(this.font, leftX, topY, colW - 86, 18, Component.literal("Search stats"));
+        searchBox.setHint(Component.literal("Search words..."));
+        searchBox.setResponder(text -> {
+            catalogPage = 0;
+            applyFilter();
+            refreshCatalogButtons();
+        });
+        this.addRenderableWidget(searchBox);
+
+        filterButton = Button.builder(Component.literal("Type: " + TYPE_FILTERS[filterIndex]), btn -> {
+            filterIndex = (filterIndex + 1) % TYPE_FILTERS.length;
+            filterButton.setMessage(Component.literal("Type: " + TYPE_FILTERS[filterIndex]));
+            catalogPage = 0;
+            applyFilter();
+            refreshCatalogButtons();
+        }).bounds(leftX + colW - 82, topY, 82, 18).build();
+        this.addRenderableWidget(filterButton);
+
+        int listStartY = topY + 22;
+        for (int i = 0; i < catalogPerPage; i++) {
+            final int rowIdx = i;
+            Button rowBtn = Button.builder(Component.literal(""), btn -> {
+                int actualIndex = catalogPage * catalogPerPage + rowIdx;
+                if (actualIndex >= 0 && actualIndex < filteredStats.size()) {
+                    selectedStat = filteredStats.get(actualIndex);
+                    updateAddButtonLabel();
+                }
+            }).bounds(leftX, listStartY + i * 21, colW, 19).build();
+            catalogRowButtons.add(rowBtn);
+            this.addRenderableWidget(rowBtn);
         }
-        int py = 52 + rowCount * 22;
-        prev = Button.builder(Component.literal("<"), b -> { page--; refreshRows(); })
-                .bounds(leftX, py, 40, 20).build();
-        next = Button.builder(Component.literal(">"), b -> { page++; refreshRows(); })
-                .bounds(leftX + leftW - 40, py, 40, 20).build();
-        this.addRenderableWidget(prev);
-        this.addRenderableWidget(next);
 
-        goalBox = new EditBox(this.font, rightX, 26, rightW, 20, Component.literal("Goal"));
-        goalBox.setValue("1000000");
+        int navY = listStartY + catalogPerPage * 21 + 2;
+        prevPageButton = Button.builder(Component.literal("< Prev"), btn -> {
+            if (catalogPage > 0) {
+                catalogPage--;
+                refreshCatalogButtons();
+            }
+        }).bounds(leftX, navY, 56, 18).build();
+        this.addRenderableWidget(prevPageButton);
+
+        nextPageButton = Button.builder(Component.literal("Next >"), btn -> {
+            int maxPage = Math.max(0, (filteredStats.size() - 1) / catalogPerPage);
+            if (catalogPage < maxPage) {
+                catalogPage++;
+                refreshCatalogButtons();
+            }
+        }).bounds(leftX + colW - 56, navY, 56, 18).build();
+        this.addRenderableWidget(nextPageButton);
+
+        int rightX = leftX + colW + 16;
+        int rightW = Math.max(160, this.width - rightX - 14);
+
+        goalBox = new EditBox(this.font, rightX, topY, 84, 18, Component.literal("Goal"));
+        goalBox.setValue("1000");
         this.addRenderableWidget(goalBox);
-        this.addRenderableWidget(Button.builder(Component.literal("Add / Update on screen"), b -> addSelected())
-                .bounds(rightX, 50, rightW, 20).build());
 
-        List<DiamondCounterClient.Tracker> list = DiamondCounterClient.trackers;
-        for (int i = 0; i < list.size(); i++) {
+        addUpdateButton = Button.builder(Component.literal("Add / Update on screen"), btn -> {
+            if (selectedStat != null) {
+                long goal = parseGoal(goalBox.getValue());
+                String cleanName = cleanDisplayName(selectedStat.label());
+                DiamondCounterClient.get().addOrUpdateStat(selectedStat.typeKey(), selectedStat.targetKey(), cleanName, goal);
+                refreshActiveButtons();
+            }
+        }).bounds(rightX + 88, topY, Math.max(90, rightW - 88), 18).build();
+        this.addRenderableWidget(addUpdateButton);
+
+        int activeTopY = topY + 34;
+        for (int i = 0; i < DiamondCounterClient.MAX_TRACKED_STATS; i++) {
             final int idx = i;
-            DiamondCounterClient.Tracker t = list.get(i);
-            String text = "X  " + DiamondCounterClient.label(t.type(), t.value()) + "  /  " + String.format("%,d", t.goal());
-            this.addRenderableWidget(Button.builder(Component.literal(text), b -> {
-                DiamondCounterClient.removeTracker(idx);
-                this.rebuildWidgets();
-            }).bounds(rightX, 90 + i * 22, rightW, 20).build());
+            Button activeBtn = Button.builder(Component.literal(""), btn -> {
+                DiamondCounterClient.get().removeStatAt(idx);
+                refreshActiveButtons();
+            }).bounds(rightX, activeTopY + i * 19, rightW, 17).build();
+            activeRowButtons.add(activeBtn);
+            this.addRenderableWidget(activeBtn);
         }
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Numbers: " + (DiamondCounterClient.shortOn() ? "Short (1M)" : "Full (1,000,000)")), b -> {
-                    DiamondCounterClient.toggleShort();
-                    b.setMessage(Component.literal("Numbers: " + (DiamondCounterClient.shortOn() ? "Short (1M)" : "Full (1,000,000)")));
-                }).bounds(rightX, this.height - 100, rightW, 20).build());
-        int half = (rightW - 4) / 2;
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Icons: " + (DiamondCounterClient.iconsOn() ? "ON" : "OFF")), b -> {
-                    DiamondCounterClient.toggleIcons();
-                    b.setMessage(Component.literal("Icons: " + (DiamondCounterClient.iconsOn() ? "ON" : "OFF")));
-                }).bounds(rightX, this.height - 124, half, 20).build());
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Mode text: " + (DiamondCounterClient.modeLineOn() ? "ON" : "OFF")), b -> {
-                    DiamondCounterClient.toggleModeLine();
-                    b.setMessage(Component.literal("Mode text: " + (DiamondCounterClient.modeLineOn() ? "ON" : "OFF")));
-                }).bounds(rightX + half + 4, this.height - 124, half, 20).build());
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Bar: " + (DiamondCounterClient.barOn() ? "ON" : "OFF")), b -> {
-                    DiamondCounterClient.toggleBar();
-                    b.setMessage(Component.literal("Bar: " + (DiamondCounterClient.barOn() ? "ON" : "OFF")));
-                }).bounds(rightX, this.height - 76, half, 20).build());
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Percent: " + (DiamondCounterClient.percentOn() ? "ON" : "OFF")), b -> {
-                    DiamondCounterClient.togglePercent();
-                    b.setMessage(Component.literal("Percent: " + (DiamondCounterClient.percentOn() ? "ON" : "OFF")));
-                }).bounds(rightX + half + 4, this.height - 76, half, 20).build());
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Counting: " + DiamondCounterClient.modeName()), b -> {
-                    DiamondCounterClient.toggleMode();
-                    b.setMessage(Component.literal("Counting: " + DiamondCounterClient.modeName()));
-                }).bounds(rightX, this.height - 52, rightW, 20).build());
-        this.addRenderableWidget(Button.builder(Component.literal("Done"), b -> this.onClose())
-                .bounds(rightX, this.height - 28, rightW, 20).build());
 
-        refreshRows();
+        int togglesY = activeTopY + DiamondCounterClient.MAX_TRACKED_STATS * 19 + 14;
+        int halfW = (rightW - 4) / 2;
+        DiamondCounterClient mod = DiamondCounterClient.get();
+
+        addToggle(rightX, togglesY, halfW, () -> "Bar: " + onOff(mod.isShowProgressBar()), mod::toggleProgressBar);
+        addToggle(rightX + halfW + 4, togglesY, halfW, () -> "Percent: " + onOff(mod.isShowPercent()), mod::togglePercent);
+
+        addToggle(rightX, togglesY + 21, halfW, () -> "Short #: " + onOff(mod.isShortNumbers()), mod::toggleShortNumbers);
+        addToggle(rightX + halfW + 4, togglesY + 21, halfW, () -> "Icons: " + onOff(mod.isShowIcons()), mod::toggleIcons);
+
+        addToggle(rightX, togglesY + 42, halfW, () -> "Mode Line: " + onOff(mod.isShowModeLine()), mod::toggleModeLine);
+        addToggle(rightX + halfW + 4, togglesY + 42, halfW, () -> "HUD: " + onOff(mod.isHudVisible()), mod::toggleHudVisible);
+
+        addToggle(rightX, togglesY + 63, rightW, () -> "Counting: " + mod.getCountingMode().label, mod::cycleCountingMode);
+
+        addToggle(rightX, togglesY + 84, halfW, () -> "Color: " + mod.getAccentColor().label, mod::cycleColor);
+        addToggle(rightX + halfW + 4, togglesY + 84, halfW, () -> "BG: " + mod.getBackgroundStyle().label, mod::cycleBackground);
+
+        addToggle(rightX, togglesY + 105, rightW, () -> "Pos: " + mod.getScreenPosition().label, mod::cyclePosition);
+
+        int sizeW = (rightW - 12) / 3;
+        addToggle(rightX, togglesY + 126, sizeW, () -> "Size -", () -> mod.setHudScale(mod.getHudScale() - 0.1f));
+        addToggle(rightX + sizeW + 6, togglesY + 126, sizeW, () -> "Size +", () -> mod.setHudScale(mod.getHudScale() + 0.1f));
+        addToggle(rightX + (sizeW + 6) * 2, togglesY + 126, sizeW, () -> "Refresh", mod::refreshStatsNow);
+
+        refreshCatalogButtons();
+        refreshActiveButtons();
+        updateAddButtonLabel();
     }
 
-    private void refreshRows() {
-        String[] tokens = searchText.toLowerCase(Locale.ROOT).trim().split("\\s+");
-        filtered = new ArrayList<>();
-        for (String[] s : ALL) {
-            String hay = s[2].toLowerCase(Locale.ROOT) + " " + s[1].toLowerCase(Locale.ROOT);
-            boolean ok = true;
-            for (String t : tokens) {
-                if (!t.isEmpty() && !hay.contains(t)) { ok = false; break; }
+    private void addToggle(int x, int y, int w, java.util.function.Supplier<String> labelFn, Runnable action) {
+        Button b = Button.builder(Component.literal(labelFn.get()), btn -> {
+            action.run();
+            btn.setMessage(Component.literal(labelFn.get()));
+        }).bounds(x, y, w, 18).build();
+        this.addRenderableWidget(b);
+    }
+
+    private void applyFilter() {
+        filteredStats.clear();
+        String query = searchBox != null ? searchBox.getValue().trim().toLowerCase(Locale.ROOT) : "";
+        String[] words = query.isEmpty() ? new String[0] : query.split("\\s+");
+        String typeFilter = TYPE_FILTERS[filterIndex];
+
+        for (StatCatalogItem item : allStats) {
+            if (!"all".equals(typeFilter) && !item.typeKey().equals(typeFilter)) {
+                continue;
             }
-            if (ok) filtered.add(s);
+            String hay = item.searchableText();
+            boolean matchAll = true;
+            for (String w : words) {
+                if (!hay.contains(w)) {
+                    matchAll = false;
+                    break;
+                }
+            }
+            if (matchAll) {
+                filteredStats.add(item);
+            }
         }
-        int maxPage = Math.max(0, (filtered.size() - 1) / rowCount);
-        page = Math.max(0, Math.min(page, maxPage));
-        for (int i = 0; i < rowCount; i++) {
-            int idx = page * rowCount + i;
-            if (idx < filtered.size()) {
-                rows[i].setMessage(Component.literal(filtered.get(idx)[2]));
-                DiamondCounterClient.setFlag(rows[i], "visible", true);
+    }
+
+    private void refreshCatalogButtons() {
+        int maxPage = Math.max(0, (filteredStats.size() - 1) / catalogPerPage);
+        if (catalogPage > maxPage) catalogPage = maxPage;
+
+        for (int i = 0; i < catalogRowButtons.size(); i++) {
+            Button btn = catalogRowButtons.get(i);
+            int idx = catalogPage * catalogPerPage + i;
+            if (idx < filteredStats.size()) {
+                StatCatalogItem item = filteredStats.get(idx);
+                boolean isSel = selectedStat != null && selectedStat.typeKey().equals(item.typeKey()) && selectedStat.targetKey().equals(item.targetKey());
+                String prefix = isSel ? "> " : "";
+                btn.setMessage(Component.literal(prefix + item.label()));
+                setWidgetVisible(btn, true);
             } else {
-                DiamondCounterClient.setFlag(rows[i], "visible", false);
+                btn.setMessage(Component.literal(""));
+                setWidgetVisible(btn, false);
             }
         }
-        DiamondCounterClient.setFlag(prev, "active", page > 0);
-        DiamondCounterClient.setFlag(next, "active", page < maxPage);
+
+        if (prevPageButton != null) prevPageButton.active = catalogPage > 0;
+        if (nextPageButton != null) nextPageButton.active = catalogPage < maxPage;
     }
 
-    private void pick(int rowIndex) {
-        int idx = page * rowCount + rowIndex;
-        if (idx >= 0 && idx < filtered.size()) selected = filtered.get(idx);
-    }
-
-    private void addSelected() {
-        if (selected == null) return;
-        long goal;
-        try {
-            goal = Long.parseLong(goalBox.getValue().replace(",", "").replace(" ", "").trim());
-        } catch (Exception e) {
-            return;
+    private void refreshActiveButtons() {
+        List<DiamondCounterClient.StatEntry> active = DiamondCounterClient.get().getTrackedStats();
+        for (int i = 0; i < activeRowButtons.size(); i++) {
+            Button btn = activeRowButtons.get(i);
+            if (i < active.size()) {
+                DiamondCounterClient.StatEntry e = active.get(i);
+                btn.setMessage(Component.literal("x " + e.displayName() + " (" + e.goal() + ")"));
+                setWidgetVisible(btn, true);
+            } else {
+                btn.setMessage(Component.literal(""));
+                setWidgetVisible(btn, false);
+            }
         }
-        if (goal <= 0) return;
-        DiamondCounterClient.setTracker(selected[0], selected[1], goal);
-        this.rebuildWidgets();
+    }
+
+    private void updateAddButtonLabel() {
+        if (addUpdateButton != null && selectedStat != null) {
+            addUpdateButton.setMessage(Component.literal("Add / Update on screen"));
+        }
+    }
+
+    private static void setWidgetVisible(Object widget, boolean visible) {
+        try {
+            Field f = net.minecraft.client.gui.components.AbstractWidget.class.getDeclaredField("visible");
+            f.setAccessible(true);
+            f.setBoolean(widget, visible);
+        } catch (Exception ignored) {}
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor g) {
-        super.extractRenderState(g);
-        g.text(this.font, "Stats Hub  -  search any stat, click it, set a goal", leftX, 4, 0xFFFFFFFF, true);
-        g.text(this.font, "Search:", leftX, 16, 0xFFAAAAAA, true);
-        String sel = selected == null ? "Click a stat in the list" : "Selected: " + selected[2];
-        g.text(this.font, sel, rightX, 4, 0xFF55FFFF, true);
-        g.text(this.font, "Goal (a number):", rightX, 16, 0xFFAAAAAA, true);
-        g.text(this.font, "On screen now (click to remove):", rightX, 76, 0xFFAAAAAA, true);
-        int py = 52 + rowCount * 22;
-        g.text(this.font, "Page " + (page + 1) + "  -  " + filtered.size() + " stats", leftX + 48, py + 6, 0xFFAAAAAA, true);
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        graphics.fill(0, 0, this.width, this.height, 0xA0000000);
+        graphics.text(this.font, "Stats Hub", 14, 10, 0xFFFFFFFF, true);
+
+        int leftX = 14;
+        int colW = Math.min(260, Math.max(170, (this.width / 2) - 24));
+        int rightX = leftX + colW + 16;
+
+        int maxPage = Math.max(1, (int) Math.ceil(filteredStats.size() / (double) catalogPerPage));
+        int navY = 24 + 22 + catalogPerPage * 21 + 6;
+        String pageLabel = "Page " + (catalogPage + 1) + "/" + maxPage + " (" + filteredStats.size() + ")";
+        graphics.text(this.font, pageLabel, leftX + 62, navY, 0xFFD1D5DB, false);
+
+        if (selectedStat != null) {
+            graphics.text(this.font, "Selected: " + selectedStat.label(), rightX, 10, 0xFF93C5FD, false);
+        }
+        graphics.text(this.font, "On screen now (click to remove):", rightX, 46, 0xFFE5E7EB, false);
+
+        super.extractRenderState(graphics);
     }
 
     @Override
     public void onClose() {
         DiamondCounterClient.openScreen(parent);
+    }
+
+    private static long parseGoal(String raw) {
+        try {
+            String cleaned = raw.replace(",", "").trim();
+            return Math.max(1L, Long.parseLong(cleaned));
+        } catch (Exception e) {
+            return 1000L;
+        }
+    }
+
+    private static String cleanDisplayName(String labelWithType) {
+        int paren = labelWithType.lastIndexOf(" (");
+        return paren > 0 ? labelWithType.substring(0, paren) : labelWithType;
+    }
+
+    private static String humanize(String idPath) {
+        String[] parts = idPath.split("_");
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p.isEmpty()) continue;
+            if (!sb.isEmpty()) sb.append(' ');
+            sb.append(Character.toUpperCase(p.charAt(0))).append(p.substring(1));
+        }
+        return sb.toString();
+    }
+
+    private static String onOff(boolean b) {
+        return b ? "ON" : "OFF";
     }
 }

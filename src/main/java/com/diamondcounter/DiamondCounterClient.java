@@ -723,7 +723,7 @@ public class DiamondCounterClient implements ClientModInitializer {
         try {
             for (String line : Files.readAllLines(currentWorldFile, StandardCharsets.UTF_8)) {
                 if (trackedStats.size() >= MAX_TRACKED_STATS) break;
-                String[] parts = line.split("\|", 4);
+                String[] parts = line.split("\\|", 4);
                 if (parts.length < 3) continue;
                 String typeKey = parts[0].trim();
                 String targetKey = parts[1].trim();

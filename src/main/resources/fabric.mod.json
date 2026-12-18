@@ -1,9 +1,13 @@
 {
   "schemaVersion": 1,
   "id": "diamondcounter",
-  "version": "${version}",
+  "version": "1.2.0",
   "name": "Stats Hub",
-  "description": "Show any Minecraft stat on screen with a live progress bar and your own goal. Client-side, read-only, no cheats.",
+  "description": "Read-only client HUD showing Minecraft statistics, goals, and progress bars.",
+  "authors": [
+    "Stats Hub"
+  ],
+  "license": "MIT",
   "environment": "client",
   "entrypoints": {
     "client": [
@@ -12,9 +16,8 @@
   },
   "depends": {
     "fabricloader": ">=0.20.1",
+    "fabric-api": ">=0.169.3+26.4",
     "minecraft": "~26.4",
-    "java": ">=25",
-    "fabric-api": "*"
-  },
-  "license": "MIT"
+    "java": ">=25"
+  }
 }
